@@ -2663,3 +2663,32 @@ class TestReceiverLed:
 
         assert client.device_type == "receiver"
         assert _led_colors(client) == [0x000000]
+
+
+@pytest.mark.asyncio
+async def test_display_brightness_follows_power_and_blanks_when_disabled(
+    client: SlimClient,
+) -> None:
+    """Each power state has its own brightness; a disabled display goes dark."""
+    client._device_type = "boom"  # noqa: SLF001
+    client.send_frame = AsyncMock()
+
+    def _sent() -> list[bytes]:
+        frames = [
+            c.args[1] for c in client.send_frame.await_args_list if c.args[0] == b"grfb"
+        ]
+        client.send_frame.reset_mock()
+        return frames
+
+    await client._render_display()  # noqa: SLF001
+    assert _sent() == [b"\x0b\x02"]
+    client.brightness_on, client.brightness_off = 3, 0
+    await client._render_display()  # noqa: SLF001
+    assert _sent() == [b"\x00\x00"]
+    client._powered = True  # noqa: SLF001
+    await client._render_display()  # noqa: SLF001
+    assert _sent() == [b"\x00\x03"]
+    await client.configure_display(disabled=True)
+    assert _sent() == [b"\x00\x00"]
+    await client.configure_display(disabled=False)
+    assert _sent() == [b"\x00\x03"]

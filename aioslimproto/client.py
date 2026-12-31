@@ -135,6 +135,9 @@ class SlimClient:
         self._muted: bool = False
         # show the idle clock as 9:05 PM instead of 21:05
         self.clock_12h: bool = os.getenv("SLIMPROTO_CLOCK_FORMAT") == "12h"
+        # display brightness while powered on and off: 0 (dark) up to 5, None for automatic
+        self.brightness_on: int | None = None
+        self.brightness_off: int | None = None
         # the alarm the player keeps itself; None is sent as "no alarm"
         self._alarm: dict[str, Any] | None = None
         self._state = PlayerState.STOPPED
@@ -254,6 +257,13 @@ class SlimClient:
             await self.display_control.set_visualization(
                 not self.display_control.disabled
             )
+        if self.display_control.disabled and self.device_type in (
+            "boom",
+            "squeezebox2",
+        ):
+            # nothing is drawn from here on: do not leave the last picture on the display
+            await self.display_control.clear()
+            await self.display_control.set_brightness(0)
         await self._render_display()
 
     @property
@@ -1012,10 +1022,11 @@ class SlimClient:
         if self.display_control.disabled:
             return
         # set display brightness based on power state
-        if self.device_type == "boom":
-            await self.display_control.set_brightness(6)
-        else:
-            await self.display_control.set_brightness(4 if self.powered else 1)
+        brightness = self.brightness_on if self.powered else self.brightness_off
+        if brightness is None:
+            # only the Boom has a light sensor
+            brightness = 6 if self.device_type == "boom" else 4 if self.powered else 1
+        await self.display_control.set_brightness(brightness)
 
         # set the visualization on playback start/stop
         if action == "playback_start":
