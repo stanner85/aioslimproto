@@ -133,6 +133,8 @@ class SlimClient:
         self._device_name: str = ""
         self._powered: bool = False
         self._muted: bool = False
+        # show the idle clock as 9:05 PM instead of 21:05
+        self.clock_12h: bool = os.getenv("SLIMPROTO_CLOCK_FORMAT") == "12h"
         # the alarm the player keeps itself; None is sent as "no alarm"
         self._alarm: dict[str, Any] | None = None
         self._state = PlayerState.STOPPED
@@ -1075,7 +1077,7 @@ class SlimClient:
         else:
             now = datetime.now().astimezone()
             time_str = now.strftime("%H:%M")
-            if os.getenv("SLIMPROTO_CLOCK_FORMAT") == "12h":
+            if self.clock_12h:
                 time_str = now.strftime("%I:%M %p").lstrip("0")
             await self.display_control.set_lines(fullscreen=time_str)
 
