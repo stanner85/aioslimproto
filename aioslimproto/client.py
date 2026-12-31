@@ -70,6 +70,10 @@ from .volume import SlimProtoVolume
 # ruff: noqa: ARG002,FBT001,FBT002,RUF006
 
 
+# the highest and, negated, the lowest bass and treble of a Boom
+BOOM_TONE_MAX = 23
+
+
 class SlimClient:
     """SLIMProto socket client."""
 
@@ -271,6 +275,43 @@ class SlimClient:
             await self.display_control.clear()
             await self.display_control.set_brightness(0)
         await self._render_display()
+
+    async def set_tone(self, bass: int, treble: int) -> None:
+        """
+        Set the bass and treble of a Boom, which forgets them when it loses power.
+
+        :param bass: The bass, from -23 to 23; 0 is flat.
+        :param treble: The treble, from -23 to 23; 0 is flat.
+        """
+        if self._device_type != "boom":
+            return
+        # a value outside its table makes the tone chip put out loud noise
+        bass, treble = (
+            max(-BOOM_TONE_MAX, min(BOOM_TONE_MAX, int(x))) for x in (bass, treble)
+        )
+        # both always go together, as attenuation: 0 is the most boost, 46 the most cut
+        await self._send_boom_dac(
+            struct.pack(
+                "!BBBBB", 55, 0, 0, BOOM_TONE_MAX - treble, BOOM_TONE_MAX - bass
+            )
+        )
+
+    async def set_stereo_xl(self, level: int) -> None:
+        """
+        Set the stereo widening of a Boom, which forgets it when it loses power.
+
+        :param level: 0 (off), 1 (low), 2 (medium) or 3 (high).
+        """
+        if self._device_type != "boom":
+            return
+        level = max(0, min(3, int(level)))
+        # -6, 0 or +6 dB of the opposite channel, as a signed 5.23 fixed point number
+        depth = int(10 ** ((level - 2) * 6 / 20) * 0x800000 + 0.5) if level else 0
+        await self._send_boom_dac(struct.pack("!Biiii", 41, depth, -depth, 0, 0))
+
+    async def _send_boom_dac(self, data: bytes) -> None:
+        """Write a register of the Boom's audio chip."""
+        await self.send_frame(b"bdac", struct.pack("!BB", 4, len(data)) + data)
 
     @property
     def connected(self) -> bool:

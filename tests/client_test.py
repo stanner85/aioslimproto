@@ -2731,3 +2731,31 @@ async def test_idle_clock_shows_the_date_under_the_time(client: SlimClient) -> N
     assert ":" in display.last_fullscreen_line
     assert display.image.crop((0, 0, 160, 20)).getbbox()
     assert display.image.crop((0, 25, 160, 32)).getbbox()
+
+
+@pytest.mark.asyncio
+async def test_boom_tone_frames_match_lms_and_stay_in_range(client: SlimClient) -> None:
+    """The register writes are the ones LMS sends, for any value asked for."""
+    client.send_frame = AsyncMock()
+    await client.set_tone(5, -5)
+    await client.set_stereo_xl(2)
+    client.send_frame.assert_not_awaited()  # no other player has these registers
+
+    client._device_type = "boom"  # noqa: SLF001
+    for args, tone in (
+        ((0, 0), b"\x17\x17"),
+        ((23, -23), b"\x2e\x00"),
+        ((-99, 99), b"\x00\x2e"),
+    ):
+        await client.set_tone(*args)
+        client.send_frame.assert_awaited_with(b"bdac", b"\x04\x05\x37\0\0" + tone)
+    for level, depth in (
+        (0, "0000000000000000"),
+        (1, "004026e7ffbfd919"),
+        (2, "00800000ff800000"),
+        (9, "00ff64c1ff009b3f"),
+    ):
+        await client.set_stereo_xl(level)
+        client.send_frame.assert_awaited_with(
+            b"bdac", b"\x04\x11\x29" + bytes.fromhex(depth) + bytes(8)
+        )
