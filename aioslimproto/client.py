@@ -15,6 +15,7 @@ from datetime import datetime
 import inspect
 import ipaddress
 import logging
+import os
 import socket
 import struct
 import time
@@ -72,6 +73,9 @@ from .volume import SlimProtoVolume
 class SlimClient:
     """SLIMProto socket client."""
 
+    _last_ir: tuple[int, int, int] | None = None
+    display_position: Callable[[str], float | None] | None = None
+
     def __init__(
         self,
         reader: StreamReader,
@@ -103,6 +107,9 @@ class SlimClient:
         self.logger = logging.getLogger(__name__)
         self.volume_control = SlimProtoVolume()
         self.display_control = SlimProtoDisplay(self)
+        self._menu_lines: tuple[str, str] | None = None
+        self._menu_until = 0.0
+        self._menu_hid_visualization = False
         # extra_data is used by the cli to exchange data
         # it will be sent as-is in in the players data
         self.extra_data: dict[str, Any] = {
@@ -222,6 +229,7 @@ class SlimClient:
         width: int | None = None,
         visualisation: VisualisationType | None = None,
         disabled: bool | None = None,
+        font_dir: str | None = None,
     ) -> None:
         """Configure display settings for this client (optional feature)."""
         if width is not None:
@@ -230,6 +238,20 @@ class SlimClient:
             self.display_control.visualisation_type = visualisation
         if disabled is not None:
             self.display_control.disabled = disabled
+        if font_dir and self.display_control.font_dir != font_dir:
+            self.display_control.font_dir = font_dir
+            # The current clock or title may already be cached in the fallback font.
+            self.display_control.last_line_one = ""
+            self.display_control.last_line_two = ""
+            self.display_control.last_fullscreen_line = ""
+        if (
+            self.device_type in ("boom", "squeezebox2")
+            and self.state == PlayerState.PLAYING
+            and not self.menu_active
+        ):
+            await self.display_control.set_visualization(
+                not self.display_control.disabled
+            )
         await self._render_display()
 
     @property
@@ -308,6 +330,11 @@ class SlimClient:
         return self._muted
 
     @property
+    def awaiting_stream_start(self) -> bool:
+        """Return whether a new stream was requested and has not started playing yet."""
+        return self._awaiting_stream_start
+
+    @property
     def state(self) -> PlayerState:
         """Return current state of player."""
         return self._state
@@ -330,8 +357,11 @@ class SlimClient:
 
     @property
     def jiffies(self) -> int:
-        """Return (realtime) epoch timestamp from player."""
-        return self._jiffies + int((time.time() - self._jiffies_timestamp) * 1000)
+        """Return 32-bit player time or zero before the first report."""
+        if not self._jiffies_timestamp:
+            return 0
+        elapsed = int((time.time() - self._jiffies_timestamp) * 1000)
+        return (self._jiffies + elapsed) & 0xFFFFFFFF
 
     # ------------------------------------------------------------------
     # LMS-compatible clock mapping and play points
@@ -962,44 +992,113 @@ class SlimClient:
         # color, on time, off time (0: no blinking), times, transition
         await self.send_frame(b"ledc", struct.pack("!IHHBB", color, 0, 0, 0, 1))
 
+    @property
+    def menu_active(self) -> bool:
+        """Return whether the player is showing an interactive menu."""
+        return self._menu_lines is not None and time.monotonic() < self._menu_until
+
+    async def show_menu(
+        self, heading: str = "", label: str = "", *, duration: float = 30
+    ) -> None:
+        """Show a temporary menu, or restore the normal display with no arguments."""
+        self._menu_lines = (heading, label) if heading or label else None
+        self._menu_until = time.monotonic() + duration
+        await self._render_display()
+
     async def _render_display(self, action: str | None = None) -> None:
         """Set display based on the current state."""
         if self.display_control.disabled:
             return
         # set display brightness based on power state
-        await self.display_control.set_brightness(4 if self.powered else 1)
+        if self.device_type == "boom":
+            await self.display_control.set_brightness(6)
+        else:
+            await self.display_control.set_brightness(4 if self.powered else 1)
 
         # set the visualization on playback start/stop
         if action == "playback_start":
+            self._menu_hid_visualization = False
             await self.display_control.set_visualization(True)
         elif action == "playback_stop":
+            self._menu_hid_visualization = False
             # clear screen entirely on playback stop
             await self.display_control.clear()
             await self.display_control.set_visualization(False)
 
+        if not self.powered or action == "playback_start":
+            self._menu_lines = None
+        if self._menu_lines and not self.menu_active:
+            self._menu_lines = None
+        if (
+            self._menu_lines or action == "show_volume"
+        ) and self.state == PlayerState.PLAYING:
+            if not self._menu_hid_visualization:
+                await self.display_control.set_visualization(False)
+                self._menu_hid_visualization = True
+        elif not self._menu_lines and self._menu_hid_visualization:
+            self._menu_hid_visualization = False
+            if self.powered:
+                await self.display_control.set_visualization(True)
         # temporary volume display
         if action == "show_volume":
-            volume_str = f"VOLUME {self.volume_level}"
-            await self.display_control.set_lines(fullscreen=volume_str)
+            await self._display_volume()
+        elif self._menu_lines:
+            await self.display_control.set_lines(*self._menu_lines)
         # temporary paused state display
-        elif self.state == PlayerState.PAUSED:
+        elif self.powered and self.state == PlayerState.PAUSED:
             await self.display_control.set_lines(fullscreen="PAUSED")
         # metadata while playing
-        elif self.powered and self.current_media:
+        elif self.powered and self.state != PlayerState.STOPPED and self.current_media:
             first_line = self.state.value
             second_line = self.current_media.url
             if artist := self.current_media.metadata.get("artist"):
                 first_line = artist
             if title := self.current_media.metadata.get("title"):
                 second_line = title
-            await self.display_control.set_lines(first_line, second_line)
+            if self._show_progress:
+                position = (
+                    self.display_position(self.player_id)
+                    if self.display_position
+                    else None
+                )
+                await self.display_control.set_lines(
+                    first_line,
+                    second_line,
+                    progress=(
+                        int(self.elapsed_seconds if position is None else position),
+                        int(self.current_media.metadata["duration"]),
+                    ),
+                )
+            else:
+                await self.display_control.set_lines(first_line, second_line)
         # player off/idle: show clock
         else:
-            time_str = datetime.now().strftime("%X")  # noqa: DTZ005
-            # display clock in local time format without seconds
-            if len(time_str.split(":")) > 2:
-                time_str = time_str[:-3]
+            now = datetime.now().astimezone()
+            time_str = now.strftime("%H:%M")
+            if os.getenv("SLIMPROTO_CLOCK_FORMAT") == "12h":
+                time_str = now.strftime("%I:%M %p").lstrip("0")
             await self.display_control.set_lines(fullscreen=time_str)
+
+    async def _display_volume(self) -> None:
+        if self.device_type in ("boom", "squeezebox2"):
+            await self.display_control.show_volume(self.volume_level)
+        else:
+            await self.display_control.set_lines(
+                fullscreen=f"VOLUME {self.volume_level}"
+            )
+
+    @property
+    def _show_progress(self) -> bool:
+        """Use the Classic's LMS mode 5 overlay for timed VU playback."""
+        return bool(
+            self.device_type == "squeezebox2"
+            and self.state == PlayerState.PLAYING
+            and self.current_media
+            and self.current_media.metadata.get("duration")
+            and self.display_control.visualisation_type
+            == VisualisationType.VU_METER_DIGITAL
+            and not self.display_control.disabled
+        )
 
     async def _send_heartbeat(self) -> None:
         """Send periodic heartbeat message to player."""
@@ -1011,7 +1110,13 @@ class SlimClient:
             # enabled on Squeezelite-ESP32 devices without displays
             if self._last_heartbeat > 1:
                 await self._render_display()
-            await asyncio.sleep(HEARTBEAT_INTERVAL)
+            if self._show_progress:
+                for second in range(HEARTBEAT_INTERVAL):
+                    await asyncio.sleep(1)
+                    if second + 1 < HEARTBEAT_INTERVAL and self._show_progress:
+                        await self._render_display()
+            else:
+                await asyncio.sleep(HEARTBEAT_INTERVAL)
 
     async def _socket_reader(self) -> None:
         """Handle incoming data from socket."""
@@ -1100,10 +1205,16 @@ class SlimClient:
         """Process incoming HELO event from player (player connected)."""
         self.logger.debug("HELO received: %s", data)
         # player connected, sends helo info message
-        (dev_id, _, mac) = struct.unpack("BB6s", data[:8])
+        (dev_id, revision, mac) = struct.unpack("BB6s", data[:8])
         device_mac = ":".join(f"{x:02x}" for x in mac)
         self._player_id = str(device_mac).lower()
         self._device_type = DEVICE_TYPE.get(dev_id, "unknown device")
+        if self._device_type == "boom":
+            self.display_control.width = 160
+            self.display_control.native_scroll = revision >= 55
+        elif self._device_type == "squeezebox2":
+            self.display_control.width = 320
+            self.display_control.native_scroll = revision >= 135
         # tune the sync deadband per device class (software 30ms, SB2 hardware 10ms)
         self.min_sync_adjust = min_sync_adjust_for(self._device_type)
         self._capabilities = parse_capabilities(data)
@@ -1163,12 +1274,17 @@ class SlimClient:
         if button == ButtonCode.POWER:
             asyncio.create_task(self.toggle_power())
             return
-        if button in (ButtonCode.PLAY, ButtonCode.PAUSE) and self._handle_transport_key(
-            play=button == ButtonCode.PLAY
+        if (
+            button in (ButtonCode.PLAY, ButtonCode.PAUSE)
+            and not (self.menu_active and button == ButtonCode.PLAY)
+            and self._handle_transport_key(play=button == ButtonCode.PLAY)
         ):
             return
         if button == ButtonCode.VOLUME_DOWN:
             asyncio.create_task(self.volume_down())
+            return
+        if button == ButtonCode.VOLUME_UP:
+            asyncio.create_task(self.volume_up())
             return
         # forward all other
         self.callback(
@@ -1201,6 +1317,30 @@ class SlimClient:
             },
         )
 
+    def _ir_repeat(self, code: int, timestamp: int) -> bool:
+        """Filter duplicate IR frames while allowing held arrows to scroll."""
+        previous = self._last_ir
+        # LMS Slim/Hardware/IR.pm uses 140 ms to distinguish a new press.
+        if previous and code == previous[0] and (timestamp - previous[1]) % 2**32 < 140:
+            self._last_ir = (code, timestamp, previous[2])
+            if code in (RemoteCode.UP, RemoteCode.DOWN):
+                return (timestamp - previous[2]) % 2**32 < 400
+            return code in (
+                RemoteCode.LEFT,
+                RemoteCode.RIGHT,
+                RemoteCode.PLAY,
+                RemoteCode.PAUSE,
+                RemoteCode.FORWARD,
+                RemoteCode.REWIND,
+                RemoteCode.POWER,
+                RemoteCode.SLEEP,
+                RemoteCode.ADD,
+                RemoteCode.NOW_PLAYING,
+                RemoteCode.BROWSE,
+            )
+        self._last_ir = (code, timestamp, timestamp)
+        return False
+
     def _process_ir(self, data: bytes) -> None:
         """Handle 'ir' command from client."""
         # format for IR:
@@ -1210,12 +1350,18 @@ class SlimClient:
         # [4]   the IR code, up to 32 bits
         timestamp, code = struct.unpack("!LxxL", data)
         self.logger.debug("IR received - position: %s - code: %s", timestamp, code)
+        if self.device_type in ("boom", "squeezebox2") and self._ir_repeat(
+            code, timestamp
+        ):
+            return
         # handle common buttons
         if code == RemoteCode.POWER:
             asyncio.create_task(self.toggle_power())
             return
-        if code in (RemoteCode.PLAY, RemoteCode.PAUSE) and self._handle_transport_key(
-            play=code == RemoteCode.PLAY
+        if (
+            code in (RemoteCode.PLAY, RemoteCode.PAUSE)
+            and not (self.menu_active and code == RemoteCode.PLAY)
+            and self._handle_transport_key(play=code == RemoteCode.PLAY)
         ):
             return
         if code == RemoteCode.VOLUME_DOWN:
@@ -1623,8 +1769,11 @@ class SlimClient:
                 )
             elif len(data) == 5:
                 display_width, display_height = struct.unpack("!HH", data[1:])
+            elif len(data) == 3:
+                (display_width,) = struct.unpack("!H", data[1:])
+                display_height = 32
             else:
-                display_width = struct.unpack("!H", data[1:])
+                return
             if display_width:
                 self.display_control.width = display_width
             if display_height:
@@ -1633,12 +1782,6 @@ class SlimClient:
             # If player reports a display resolution with a value of 0
             if display_width == 0 or display_height == 0:
                 self.display_control.disabled = True
-                # Disable the display
-            elif self.display_control.width != display_width:
-                # If the display resolution reported by the player doesn't match
-                # the display resolution we're currently using
-                self.display_control.width = display_width
-                # Update the display width
 
             # Trigger an event callback for "PLAYER_DISPLAY_RESOLUTION"
             resolution = f"{display_width} x {display_height}"

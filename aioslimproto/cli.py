@@ -130,6 +130,9 @@ def parse_value(
     if isinstance(raw_value, str):
         key = None
         value = raw_value
+        # LMS sync commands take a bare player MAC as a positional argument.
+        if re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", raw_value):
+            return raw_value.lower()
         if ":" in raw_value:
             # this is a key:value pair
             key, value = raw_value.split(":", 1)
@@ -1005,10 +1008,15 @@ class SlimProtoCLI:
             "player_is_upgrading": 0,
             "power": int(player.powered),
             "signalstrength": 0,
-            # Only send waitingToPlay during buffering (as 1: the client treats 0 as true)
+            # Only send waitingToPlay while nothing is playing yet (as 1: the client treats 0
+            # as true). When the next track of a gapless handoff is requested the state is
+            # buffering, but the current track keeps playing out of the player's buffer, and
+            # a client that sees the flag stops moving its progress bar until the next track
+            # starts.
             **(
                 {"waitingToPlay": 1}
                 if player.state in (PlayerState.BUFFERING, PlayerState.BUFFER_READY)
+                and (player.awaiting_stream_start or not player.current_media)
                 else {}
             ),
         }

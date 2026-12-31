@@ -74,6 +74,57 @@ def _frame(operation: bytes, payload: bytes) -> bytes:
     return operation + struct.pack("!I", len(payload)) + payload
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["boom", "squeezebox2"])
+async def test_classic_hardware_capabilities(client: SlimClient, model: str) -> None:
+    """Legacy hardware has native FLAC and a 48 kHz ceiling even without HELO tags."""
+    client._device_type = model  # noqa: SLF001
+    assert client.max_sample_rate == 48000
+    assert "flc" in client.supported_codecs
+
+
+@pytest.mark.asyncio
+async def test_loading_fonts_redraws_the_same_minute(client: SlimClient) -> None:
+    """A host-supplied font directory invalidates cached display content once."""
+    display = client.display_control
+    display._render_display = AsyncMock()  # noqa: SLF001
+    await client.configure_display()
+    await client.configure_display(font_dir="/cached/graphics")
+    assert display.font_dir == "/cached/graphics"
+    assert display._render_display.await_count == 2  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_stopped_track_does_not_cover_clock(client: SlimClient) -> None:
+    """A retained queue item should not leave its title on the idle VFD."""
+    client._powered = True  # noqa: SLF001
+    client._state = PlayerState.STOPPED  # noqa: SLF001
+    client._current_media = MediaDetails(url=_TRACK_URL)  # noqa: SLF001
+    lines = AsyncMock()
+    client.display_control.set_lines = lines
+    await client._render_display()  # noqa: SLF001
+    assert lines.await_args is not None
+    assert ":" in lines.await_args.kwargs["fullscreen"]
+
+
+@pytest.mark.asyncio
+async def test_menu_survives_heartbeat(client: SlimClient) -> None:
+    """A foreground menu owns the screen until closed or timed out."""
+    client._powered = True  # noqa: SLF001
+    client._state = PlayerState.PLAYING  # noqa: SLF001
+    display = client.display_control
+    display.set_visualization = AsyncMock()
+    display.set_lines = AsyncMock()
+    await client.show_menu("Artist", "Tokyo")
+    await client._render_display()  # noqa: SLF001
+    display.set_lines.assert_awaited_with("Artist", "Tokyo")
+    display.set_visualization.assert_awaited_once_with(False)  # noqa: FBT003
+    client._menu_until = 0  # noqa: SLF001
+    await client._render_display()  # noqa: SLF001
+    assert not client.menu_active
+    display.set_visualization.assert_awaited_with(True)  # noqa: FBT003
+
+
 class TestPromoteNextMediaOnStmu:
     """STMu (decoder underrun) can race ahead of the STMd that normally promotes."""
 
@@ -312,6 +363,23 @@ def _button_events(client: SlimClient) -> list[dict[str, int | str]]:
         event_call.args[2]
         for event_call in callback.call_args_list
         if event_call.args[1] == EventType.PLAYER_BTN_EVENT
+    ]
+
+
+@pytest.mark.asyncio
+async def test_boom_ir_repeat_filter(client: SlimClient) -> None:
+    """Reject repeated selections across tick wrap, but allow scrolling and new taps."""
+    client._device_type = "boom"  # noqa: SLF001
+    for tick in (0xFFFFFFF0, 90, 195, 345):
+        _press(client, "ir", "RIGHT", tick)
+    for tick in (500, 600, 700, 800, 900, 1000):
+        _press(client, "ir", "DOWN", tick)
+    assert [event["timestamp"] for event in _button_events(client)] == [
+        0xFFFFFFF0,
+        345,
+        500,
+        900,
+        1000,
     ]
 
 
@@ -1612,6 +1680,16 @@ def _stmp_payload(jiffies: int, elapsed_ms: int) -> bytes:
 
 class TestJiffies:
     """jiffies follows the player clock from its last STMt, whatever the stream does."""
+
+    @pytest.mark.asyncio
+    async def test_start_before_heartbeat_and_wrap(
+        self, live_client: SlimClient, now: list[float]
+    ) -> None:
+        """A reconnect before the first status must never pack the host Unix epoch."""
+        assert live_client.jiffies == 0
+        await live_client._process_stat(_stmt_payload(0xFFFFFFF0), received=0.0)  # noqa: SLF001
+        now[0] += 0.5
+        assert live_client.jiffies == 484
 
     @pytest.fixture
     def now(self, monkeypatch: pytest.MonkeyPatch) -> list[float]:

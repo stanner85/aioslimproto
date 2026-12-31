@@ -15,7 +15,7 @@ class NoVisualisation:
 
     id = 0
 
-    def pack(self) -> None:
+    def pack(self) -> bytes:
         """Pack data for sending."""
         return struct.pack("!BB", self.id, 0)
 
@@ -25,7 +25,7 @@ class WaveForm:
 
     id = 3
 
-    def pack(self) -> None:
+    def pack(self) -> bytes:
         """Pack data for sending."""
         return struct.pack("!BB", self.id, 0)
 
@@ -66,7 +66,7 @@ class SpectrumAnalyser:
             self,
             position: int,
             width: int,
-            orientation: Orientation = Orientation.ltr,
+            orientation: int = Orientation.ltr,
             bar_width: int = 4,
             bar_space: int = 1,
             bar_grey: int = 1,
@@ -83,7 +83,7 @@ class SpectrumAnalyser:
             self.cap_grey = cap_grey
             self.clipping = clipping
 
-        def pack(self) -> None:
+        def pack(self) -> bytes:
             """Pack data for sending."""
             return struct.pack(
                 "!8I",
@@ -112,7 +112,7 @@ class SpectrumAnalyser:
         self.left = left
         self.right = right
 
-    def pack(self) -> None:
+    def pack(self) -> bytes:
         """Pack data for sending."""
         # Parameters for the spectrum analyzer:
         #   0 - Channels: stereo == 0, mono == 1
@@ -129,11 +129,11 @@ class SpectrumAnalyser:
         #   10 - Bar cap intensity (greyscale): 1-3
         # Right channel parameters (not required for mono):
         #   11-18 - same as left channel parameters
-        count = 3 + 8 + 8 if self.channels == self.Channels.stereo else 3
+        count = 19 if self.channels == self.Channels.stereo else 11
         header = struct.pack("!BB", self.id, count)
         basic = struct.pack("!III", self.channels, self.bandwidth, self.preemphasis)
         left = self.left.pack()
-        right = self.right.pack() if self.channels == self.Channels.stereo else ""
+        right = self.right.pack() if self.channels == self.Channels.stereo else b""
         return header + basic + left + right
 
 
@@ -162,7 +162,7 @@ class VUMeter:
             self.position = position
             self.width = width
 
-        def pack(self) -> None:
+        def pack(self) -> bytes:
             """Pack data for sending."""
             return struct.pack(
                 "!2I",
@@ -183,7 +183,7 @@ class VUMeter:
         self.left = left
         self.right = right
 
-    def pack(self) -> None:
+    def pack(self) -> bytes:
         """Pack data for sending."""
         # Parameters for the vumeter:
         #   0 - Channels: stereo == 0, mono == 1
@@ -193,9 +193,7 @@ class VUMeter:
         #   3 - Width in pixels
         # Right channel parameters (not required for mono):
         #   4-5 - same as left channel parameters
-        header = struct.pack("!BBB", self.id, self.channels, self.style)
-
-        count = 3 + 8 + 8 if self.channels == self.Channels.stereo else 3
+        count = 6 if self.channels == self.Channels.stereo else 4
         header = struct.pack("!BB", self.id, count)
         basic = struct.pack("!II", self.channels, self.style)
 

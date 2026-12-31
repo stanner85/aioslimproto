@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from PIL import Image, ImageDraw, ImageFont
 
 from .models import VisualisationType
+from .vfd import render_vfd
 from .visualisation import (
     NoVisualisation,
     SpectrumAnalyser,
@@ -66,6 +67,12 @@ class SlimProtoDisplay:
     """Representation of a Slimproto display."""
 
     disabled: bool = False
+    native_scroll: bool = False
+    font_dir: str | None = None
+    _reserved: int = 0
+    _last_reserved: int = 0
+    _last_progress: tuple[int, int] | None = None
+    _scrolling: bool = False
     height: int = 32
     last_brightness: int = -1
     last_line_one: str = ""
@@ -119,7 +126,28 @@ class SlimProtoDisplay:
 
     async def clear(self) -> None:
         """Clear the display."""
-        self.image.paste(0, (0, 0, self.width, 32))
+        self.image = Image.new("1", (self.width, 32))
+        self._scrolling = False
+        self.last_line_one = self.last_line_two = self.last_fullscreen_line = ""
+        await self._render_display()
+
+    async def show_volume(self, level: int) -> None:
+        """Display a numeric level with a proportional bar on the second line."""
+        self._scrolling = False
+        label = f"Volume: {level}"
+        frame = await asyncio.to_thread(
+            render_vfd, self.width, label, "", "", font_dir=self.font_dir
+        )
+        if frame is None:
+            await self.set_lines("Volume", str(level))
+            return
+        self.image = frame[0]
+        self.last_line_one = self.last_line_two = self.last_fullscreen_line = ""
+        draw = ImageDraw.Draw(self.image)
+        draw.rectangle((0, 15, self.width - 1, 29), outline=255)
+        filled = round((self.width - 6) * level / 100)
+        if filled > 0:
+            draw.rectangle((3, 18, 2 + filled, 26), fill=255)
         await self._render_display()
 
     async def set_lines(
@@ -127,41 +155,93 @@ class SlimProtoDisplay:
         line_one: str = "",
         line_two: str = "",
         fullscreen: str = "",
+        *,
+        progress: tuple[int, int] | None = None,
     ) -> None:
         """Set (predefined) text lines on display."""
-        if self.image.width != self.width:
-            self.image = Image.new("1", (self.width, 32))
-        if fullscreen:
-            # clear regular lines when setting fullscreen
-            self.last_line_one = ""
-            self.last_line_two = ""
-        else:
-            self.last_fullscreen_line = ""
-        # process line 1
-        if self.last_line_one != line_one:
-            self.last_line_one = line_one
-            font = self.fonts["DejaVu-Sans"]
-            im = font.render(line_one, 11, self.width, 14)
-            self.image.paste(im, (0, 0))
-        # process line 2
-        if self.last_line_two != line_two:
-            self.last_line_two = line_two
+        content = (line_one, line_two, fullscreen)
+        same_content = (
+            self._last_reserved == self._reserved
+            and self.image.width == self.width
+            and content
+            == (
+                self.last_line_one,
+                self.last_line_two,
+                self.last_fullscreen_line,
+            )
+        )
+        if same_content and self._last_progress == progress:
+            return
+        image = None
+        scrolling = None
+        vfd = self.player.device_type in ("boom", "squeezebox2")
+        if vfd:
+            frame = await asyncio.to_thread(
+                render_vfd,
+                self.width,
+                *content,
+                scroll=self.native_scroll,
+                viewport=self.width - self._reserved,
+                font_dir=self.font_dir,
+                progress=progress,
+            )
+            if frame:
+                image, scrolling = frame
+        if image is None:
             font = self.fonts["DejaVu-Sans-Condensed-Bold"]
-            if len(line_two) > self.width / 8:
-                font_size = 12
-            elif len(line_two) > self.width / 4:
-                font_size = 14
+            image = Image.new("1", (self.width, 32))
+            if fullscreen:
+                if vfd and ":" in fullscreen:
+                    clock = font.render(fullscreen, 36, self.width, 48)
+                    clock = clock.crop(clock.getbbox())
+                    image.paste(
+                        clock,
+                        ((self.width - clock.width) // 2, (32 - clock.height) // 2),
+                    )
+                else:
+                    image = font.render(fullscreen, 22, self.width, 32)
             else:
-                font_size = 16
-            im = font.render(line_two, font_size, self.width, 18)
-            self.image.paste(im, (0, 14))
-        # process fullscreen message/text
-        if self.last_fullscreen_line != fullscreen:
-            self.last_fullscreen_line = fullscreen
-            font = self.fonts["DejaVu-Sans-Condensed-Bold"]
-            im = font.render(fullscreen, 22, self.width, 32)
-            self.image.paste(im, (0, 0))
+                image.paste(
+                    self.fonts["DejaVu-Sans"].render(line_one, 11, self.width, 14)
+                )
+                size = 16 if vfd or len(line_two) <= self.width / 8 else 12
+                image.paste(font.render(line_two, size, self.width, 18), (0, 14))
+        self.image = image
+        self._last_progress = progress
+        self._last_reserved = self._reserved
+        self.last_line_one, self.last_line_two, self.last_fullscreen_line = content
+        if scrolling is not None:
+            if self._scrolling and same_content:
+                await self._scroll_background()
+            else:
+                await self._scroll_title(scrolling)
+            self._scrolling = True
+            return
+        self._scrolling = False
         await self._render_display()
+
+    async def _scroll_title(self, title: Image.Image) -> None:
+        """Send LMS's wrapped title strip, then the background that starts motion."""
+        width = self.image.width
+        strip = title.transpose(Image.Transpose.TRANSPOSE).tobytes()
+        # The firmware accepts ten screen widths, including one repeated viewport.
+        # LMS pads with 40 columns and aligns the wrap to a two-pixel step.
+        end = min(title.width + 42 - title.width % 2, width * 9)
+        data = strip[: end * 4].ljust(end * 4, b"\0") + strip[: width * 4]
+        pause = 1500 if self.player.device_type == "boom" else 3600
+        header = struct.pack("!BBIIHHH", 1, 1, pause, 33, 2, 0, end)
+        for offset in range(0, len(data), 1280):
+            chunk = struct.pack("!H", offset) + data[offset : offset + 1280]
+            await self.player.send_frame(b"grfs", header + chunk)
+        await self._scroll_background()
+
+    async def _scroll_background(self) -> None:
+        """Refresh the fixed row without resetting the firmware's scroll position."""
+        width = self.image.width
+        background = self.image.transpose(Image.Transpose.TRANSPOSE).tobytes()
+        await self.player.send_frame(
+            b"grfg", struct.pack("!HH", 1, width - self._reserved) + background
+        )
 
     async def _render_display(
         self,
@@ -170,35 +250,29 @@ class SlimProtoDisplay:
         param: int = 0,
     ) -> None:
         """Render display and send it to the player."""
-
-        def pack() -> bytes:
-            """Return the packed frame ready for transmission."""
-            pixmap = self.image.load()
-            words = []
-            for col in range(self.width):
-                word = 0
-                for bit in range(32):
-                    to_set = 1 if pixmap[col, 31 - bit] else 0
-                    word += to_set << bit
-                words.append(word)
-            bitmap = struct.pack(f"!{self.width}I", *words)
-            return struct.pack("!Hcb", offset, transition.encode(), param) + bitmap
-
-        data = await asyncio.get_running_loop().run_in_executor(None, pack)
+        # grfe stores columns left to right, top pixel in the most significant bit.
+        bitmap = self.image.transpose(Image.Transpose.TRANSPOSE).tobytes()
+        data = struct.pack("!Hcb", offset, transition.encode(), param) + bitmap
         await self.player.send_frame(b"grfe", data)
 
     async def set_brightness(self, brightness: int) -> None:
         """Set brightness of display."""
         brightness = max(brightness, 0)
-        brightness = min(brightness, 4)
+        boom = self.player.device_type == "boom"
+        brightness = min(brightness, 6 if boom else 4)
         if self.last_brightness == brightness:
             return
-        await self.player.send_frame(b"grfb", struct.pack("!H", brightness))
+        # Boom automatic brightness: (21 - sensitivity) in high byte, minimum in low.
+        value = 0x0B02 if brightness == 6 else brightness
+        if self.player.device_type == "squeezebox2":
+            value = (65535, 0, 1, 3, 4)[brightness]
+        await self.player.send_frame(b"grfb", struct.pack("!H", value))
         self.last_brightness = brightness
 
     async def set_visualization(self, show: bool = True) -> None:
         """Show visualization."""
         esp32 = self.player.device_type == "squeezeesp32"
+        self._reserved = 0
         if show:
             if self.visualisation_type == VisualisationType.SPECTRUM_ANALYZER and esp32:
                 data = SpectrumAnalyserESP32(width=self.width).pack()
@@ -208,6 +282,8 @@ class SlimProtoDisplay:
                 self.visualisation_type == VisualisationType.VU_METER_DIGITAL and esp32
             ):
                 data = VUMeterESP32(VUMeter.Style.digital, self.width).pack()
+            elif self.player.device_type in ("boom", "squeezebox2"):
+                data = self._vfd_visualization()
             elif self.visualisation_type == VisualisationType.SPECTRUM_ANALYZER:
                 data = SpectrumAnalyser().pack()
             elif self.visualisation_type == VisualisationType.VU_METER_ANALOG:
@@ -222,3 +298,48 @@ class SlimProtoDisplay:
         else:
             # disable visualization
             await self.player.send_frame(b"visu", NoVisualisation().pack())
+
+    def _vfd_visualization(self) -> bytes:
+        """Build LMS Boom and Squeezebox2 visualization layouts."""
+        boom = self.player.device_type == "boom"
+        if self.visualisation_type == VisualisationType.SPECTRUM_ANALYZER:
+            size = 80 if boom else 160
+            bar = 3 if boom else 4
+            return SpectrumAnalyser(
+                left=SpectrumAnalyser.SpectrumChannel(
+                    0, size, bar_width=bar, cap_grey=1
+                ),
+                right=SpectrumAnalyser.SpectrumChannel(
+                    81 if boom else 160,
+                    size,
+                    orientation=SpectrumAnalyser.SpectrumChannel.Orientation.rtl,
+                    bar_width=bar,
+                    cap_grey=1,
+                ),
+            ).pack()
+        if self.visualisation_type == VisualisationType.SPECTRUM_SMALL:
+            self._reserved = 15 if boom else 42
+            return SpectrumAnalyser(
+                channels=SpectrumAnalyser.Channels.mono,
+                bandwidth=SpectrumAnalyser.Bandwidth.low,
+                left=SpectrumAnalyser.SpectrumChannel(
+                    146 if boom else 280,
+                    16 if boom else 40,
+                    bar_width=2 if boom else 4,
+                    bar_space=0 if boom else 1,
+                    clipping=0,
+                ),
+            ).pack()
+        if self.visualisation_type == VisualisationType.VU_METER_DIGITAL:
+            self._reserved = 15 if boom else 42
+            size = 6 if boom else 18
+            return VUMeter(
+                VUMeter.Style.digital,
+                left=VUMeter.VUMeterChannel(146 if boom else 280, size),
+                right=VUMeter.VUMeterChannel(154 if boom else 302, size),
+            ).pack()
+        if not boom and self.visualisation_type == VisualisationType.VU_METER_ANALOG:
+            return VUMeter(VUMeter.Style.analog).pack()
+        if self.visualisation_type == VisualisationType.WAVEFORM:
+            return WaveForm().pack()
+        return NoVisualisation().pack()

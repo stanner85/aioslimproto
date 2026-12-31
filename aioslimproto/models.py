@@ -184,6 +184,7 @@ class VisualisationType(Enum):
 
     NONE = "none"
     SPECTRUM_ANALYZER = "spectrum_analyzer"
+    SPECTRUM_SMALL = "spectrum_small"
     VU_METER_ANALOG = "vu_meter_analog"
     VU_METER_DIGITAL = "vu_meter_digital"
     WAVEFORM = "waveform"
@@ -229,21 +230,27 @@ class ButtonCode(IntEnum):
     """Enum with all (known) button codes."""
 
     POWER = 65546
-    PRESET_1 = 131104
-    PRESET_2 = 131105
-    PRESET_3 = 131106
-    PRESET_4 = 131107
-    PRESET_5 = 131108
-    PRESET_6 = 131109
+    # LMS IR/Front_Panel.ir: wheel ticks only have a down event. Other actions
+    # use the release event to avoid processing the same click twice.
+    KNOB_LEFT = 0x0001005A
+    KNOB_RIGHT = 0x0001005B
+    PRESET_1 = 0x00020023
+    PRESET_2 = 0x00020024
+    PRESET_3 = 0x00020025
+    PRESET_4 = 0x00020026
+    PRESET_5 = 0x00020027
+    PRESET_6 = 0x00020028
     BACK = 131085
     PLAY = 131090
     ADD = 131091
     UP = 131083
+    DOWN = 0x0002000C
     OK = 131086
     REWIND = 131088
     PAUSE = 131095
-    FORWARD = 131101
-    VOLUME_DOWN = 131081
+    FORWARD = 0x00020011
+    VOLUME_UP = 0x00020019
+    VOLUME_DOWN = 0x0002001A
     POWER_RELEASE = 131082
 
 

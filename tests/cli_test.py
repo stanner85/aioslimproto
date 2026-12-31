@@ -19,11 +19,20 @@ from aioslimproto.cli import (
     SlimCLICommand,
     SlimProtoCLI,
     _drop_empty_quality_fields,
+    parse_args,
     playlist_item_from_media_details,
 )
 from aioslimproto.client import SlimClient
 from aioslimproto.models import EventType, MediaDetails, PlayerState, SlimEvent
 from aioslimproto.server import SlimServer
+
+
+def test_sync_player_address_is_positional() -> None:
+    """Keep an LMS sync peer address intact without changing tagged parameters."""
+    assert parse_args(["00:04:20:2A:C6:04", "menu:menu"]) == (
+        ["00:04:20:2a:c6:04"],
+        {"menu": "menu"},
+    )
 
 
 @pytest.fixture
@@ -86,6 +95,7 @@ def dummy_player() -> SlimClient:
             volume_level=50,
             volume_set=AsyncMock(),
             muted=False,
+            awaiting_stream_start=False,
             mute=AsyncMock(),
             alarm_fields=lambda: {
                 "alarm_state": "none",
@@ -1903,6 +1913,40 @@ class TestStatusShape:
         status = await self._status(dummy_server, dummy_player)
 
         assert status["mode"] == "play"
+        assert status["waitingToPlay"] == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", [PlayerState.BUFFERING, PlayerState.BUFFER_READY])
+    async def test_waiting_to_play_is_left_out_while_the_current_track_plays_out(
+        self,
+        dummy_server: SlimServer,
+        dummy_player: SlimClient,
+        state: PlayerState,
+    ) -> None:
+        """A gapless handoff buffers the next track while the current one plays."""
+        dummy_player.state = state
+        dummy_player.current_media = self._media(duration=265)  # type: ignore[misc]
+        dummy_player.awaiting_stream_start = False  # type: ignore[misc]
+
+        status = await self._status(dummy_server, dummy_player)
+
+        assert "waitingToPlay" not in status
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", [PlayerState.BUFFERING, PlayerState.BUFFER_READY])
+    async def test_waiting_to_play_is_sent_while_a_new_stream_is_awaited(
+        self,
+        dummy_server: SlimServer,
+        dummy_player: SlimClient,
+        state: PlayerState,
+    ) -> None:
+        """After a flush (a seek or a new track) nothing plays until it starts."""
+        dummy_player.state = state
+        dummy_player.current_media = self._media(duration=265)  # type: ignore[misc]
+        dummy_player.awaiting_stream_start = True  # type: ignore[misc]
+
+        status = await self._status(dummy_server, dummy_player)
+
         assert status["waitingToPlay"] == 1
 
     @pytest.mark.asyncio
