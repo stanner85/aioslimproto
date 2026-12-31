@@ -192,12 +192,19 @@ class SlimProtoDisplay:
             image = Image.new("1", (self.width, 32))
             if fullscreen:
                 if vfd and ":" in fullscreen:
-                    clock = font.render(fullscreen, 36, self.width, 48)
+                    size = 26 if line_one else 36
+                    clock = font.render(fullscreen, size, self.width, 48)
                     clock = clock.crop(clock.getbbox())
-                    image.paste(
-                        clock,
-                        ((self.width - clock.width) // 2, (32 - clock.height) // 2),
-                    )
+                    top = 0 if line_one else (32 - clock.height) // 2
+                    image.paste(clock, ((self.width - clock.width) // 2, top))
+                    if line_one:
+                        date = self.fonts["DejaVu-Sans"].render(
+                            line_one, 10, self.width, 14
+                        )
+                        date = date.crop(date.getbbox())
+                        image.paste(
+                            date, ((self.width - date.width) // 2, 32 - date.height)
+                        )
                 else:
                     image = font.render(fullscreen, 22, self.width, 32)
             else:

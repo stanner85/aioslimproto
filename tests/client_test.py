@@ -1,5 +1,6 @@
 """Tests for SlimClient's stream start and next-media promotion."""
 
+from datetime import datetime, timedelta
 import asyncio
 from collections.abc import Awaitable, Callable
 import logging
@@ -2692,3 +2693,41 @@ async def test_display_brightness_follows_power_and_blanks_when_disabled(
     assert _sent() == [b"\x00\x00"]
     await client.configure_display(disabled=False)
     assert _sent() == [b"\x00\x03"]
+
+
+@pytest.mark.asyncio
+async def test_display_dims_at_night_and_never_brightens(client: SlimClient) -> None:
+    """The night brightness holds between its times and stays below the day's."""
+    client._device_type = "boom"  # noqa: SLF001
+    client.send_frame = AsyncMock()
+    now = datetime.now().astimezone()
+    hour = timedelta(hours=1)
+    client.night_brightness = 1
+    client.night_start, client.night_end = (now - hour).time(), (now + hour).time()
+    assert client._display_brightness() == 1  # noqa: SLF001
+    client.brightness_off = 0
+    assert client._display_brightness() == 0  # noqa: SLF001
+    client._powered = True  # noqa: SLF001
+    client.night_brightness = 0
+    assert client._display_brightness() == 0  # noqa: SLF001
+    # using the player at night makes a dark display readable
+    assert client._display_brightness("show_volume") == 1  # noqa: SLF001
+    client.night_start, client.night_end = (now + hour).time(), (now - hour).time()
+    assert client._display_brightness() == 6  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_idle_clock_shows_the_date_under_the_time(client: SlimClient) -> None:
+    """The date is drawn in the bottom rows of the clock."""
+    client._device_type = "boom"  # noqa: SLF001
+    client.send_frame = AsyncMock()
+    display = client.display_control
+    display.width = 160
+    await client._render_display()  # noqa: SLF001
+    assert display.last_line_one == ""
+    client.show_date = True
+    await client._render_display()  # noqa: SLF001
+    assert str(datetime.now().astimezone().day) in display.last_line_one
+    assert ":" in display.last_fullscreen_line
+    assert display.image.crop((0, 0, 160, 20)).getbbox()
+    assert display.image.crop((0, 25, 160, 32)).getbbox()

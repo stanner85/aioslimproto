@@ -27,6 +27,36 @@ def _fallback(path: Path, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(str(path), size)
 
 
+def _render_clock(
+    root: Path, suffix: str, width: int, date: str, clock: str
+) -> Image.Image | None:
+    """Render the time with the date under it, in the largest font that leaves room."""
+    result = Image.new("1", (width, 32))
+    lines: list[Image.Image] = []
+    for style in ("full", "standard"):
+        lines = []
+        for name, text in (
+            (f"{style}{suffix}.2", clock),
+            (f"standard{suffix}.1", date),
+        ):
+            path = root / f"{name}.font.bmp"
+            if not path.is_file():
+                return None
+            glyphs = _atlas(path)
+            line = Image.new("1", (width, 32))
+            x = 0
+            for char in text:
+                glyph = glyphs[ord(char)]
+                line.paste(glyph, (x, 0))
+                x += glyph.width + glyphs[0].width
+            lines.append(line.crop(line.getbbox()))
+        if lines[0].height + lines[1].height < result.height:
+            break
+    for line, top in zip(lines, (0, result.height - lines[1].height), strict=True):
+        result.paste(line, ((width - line.width) // 2, top), line)
+    return result
+
+
 def render_vfd(
     width: int,
     line_one: str,
@@ -43,6 +73,9 @@ def render_vfd(
         return None
     root = Path(directory)
     suffix = "_n" if width == 160 else ""
+    if fullscreen and line_one:
+        clock = _render_clock(root, suffix, width, line_one, fullscreen)
+        return (clock, None) if clock else None
     result = Image.new("1", (width, 32))
     visible = viewport or width
     scrolling = None

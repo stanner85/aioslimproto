@@ -11,7 +11,7 @@ import asyncio
 from asyncio import StreamReader, StreamWriter, create_task, timeout
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, time as dt_time
 import inspect
 import ipaddress
 import logging
@@ -138,6 +138,12 @@ class SlimClient:
         # display brightness while powered on and off: 0 (dark) up to 5, None for automatic
         self.brightness_on: int | None = None
         self.brightness_off: int | None = None
+        # brightness between two times of the day, None for no difference at night
+        self.night_brightness: int | None = None
+        self.night_start = dt_time(22)
+        self.night_end = dt_time(7)
+        # show the date under the idle clock
+        self.show_date: bool = False
         # the alarm the player keeps itself; None is sent as "no alarm"
         self._alarm: dict[str, Any] | None = None
         self._state = PlayerState.STOPPED
@@ -1017,16 +1023,34 @@ class SlimClient:
         self._menu_until = time.monotonic() + duration
         await self._render_display()
 
+    def _is_night(self) -> bool:
+        """Return whether the time of day is in the night hours, which may pass midnight."""
+        now = datetime.now().astimezone().time()
+        if self.night_start <= self.night_end:
+            return self.night_start <= now < self.night_end
+        return now >= self.night_start or now < self.night_end
+
+    def _display_brightness(self, action: str | None = None) -> int:
+        """Return the brightness for the power state and the time of day."""
+        brightness = self.brightness_on if self.powered else self.brightness_off
+        if self.night_brightness is not None and self._is_night():
+            # the night only dims: a display that is darker already stays so
+            night = self.night_brightness
+            brightness = night if brightness is None else min(night, brightness)
+            if self.powered and (self.menu_active or action == "show_volume"):
+                # someone is using it, so a dark display has to be readable
+                brightness = max(brightness, 1)
+        if brightness is None:
+            # only the Boom has a light sensor
+            brightness = 6 if self.device_type == "boom" else 4 if self.powered else 1
+        return brightness
+
     async def _render_display(self, action: str | None = None) -> None:
         """Set display based on the current state."""
         if self.display_control.disabled:
             return
         # set display brightness based on power state
-        brightness = self.brightness_on if self.powered else self.brightness_off
-        if brightness is None:
-            # only the Boom has a light sensor
-            brightness = 6 if self.device_type == "boom" else 4 if self.powered else 1
-        await self.display_control.set_brightness(brightness)
+        await self.display_control.set_brightness(self._display_brightness(action))
 
         # set the visualization on playback start/stop
         if action == "playback_start":
@@ -1090,7 +1114,10 @@ class SlimClient:
             time_str = now.strftime("%H:%M")
             if self.clock_12h:
                 time_str = now.strftime("%I:%M %p").lstrip("0")
-            await self.display_control.set_lines(fullscreen=time_str)
+            date = (
+                {"line_one": f"{now:%A} {now.day} {now:%B}"} if self.show_date else {}
+            )
+            await self.display_control.set_lines(**date, fullscreen=time_str)
 
     async def _display_volume(self) -> None:
         if self.device_type in ("boom", "squeezebox2"):
